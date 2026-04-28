@@ -1562,6 +1562,7 @@ impl TerminalManager {
                         model.record_ambient_execution_ended(ended_session_id.clone());
                     });
                 }
+                terminal_view.on_ambient_agent_session_ended(ctx);
             });
         }
         if Self::current_network(current_network)
