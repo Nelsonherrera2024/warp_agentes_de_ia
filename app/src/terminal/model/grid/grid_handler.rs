@@ -1119,8 +1119,8 @@ impl GridHandler {
                     // Note that if any one of the two fragments has separator, we shouldn't
                     // concatenate them.
                     (Some(prev_line_fragment), Some(current_line_fragment))
-                        if prev_line_fragment.has_separator()
-                            || current_line_fragment.has_separator() =>
+                        if !prev_line_fragment.has_separator()
+                            && !current_line_fragment.has_separator() =>
                     {
                         let mut fragment =
                             prev_line_fragments.pop().expect("Fragment should exist");
@@ -1175,8 +1175,8 @@ impl GridHandler {
 
                 match (current_line_fragments.last(), next_line_fragments.first()) {
                     (Some(current_line_fragment), Some(next_line_fragment))
-                        if current_line_fragment.has_separator()
-                            || next_line_fragment.has_separator() =>
+                        if !current_line_fragment.has_separator()
+                            && !next_line_fragment.has_separator() =>
                     {
                         let mut fragment =
                             current_line_fragments.pop().expect("Fragment should exist");
