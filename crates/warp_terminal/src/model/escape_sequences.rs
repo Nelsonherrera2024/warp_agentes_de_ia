@@ -551,6 +551,7 @@ fn cursor_movement_keystroke_to_escape_sequence(
 fn map_special_key_to_bytes(key: &str) -> Option<&[u8]> {
     match key {
         "backspace" => Some("\x7f".as_bytes()),
+        "enter" => Some("\r".as_bytes()),
         "insert" => Some("\x1b[2~".as_bytes()),
         "delete" => Some("\x1b[3~".as_bytes()),
         "pageup" => Some("\x1b[5~".as_bytes()),
@@ -567,9 +568,13 @@ fn meta_keystroke_to_escape_sequence(
     _mode_provider: &impl ModeProvider,
 ) -> Option<Vec<u8>> {
     // On mac, we have a setting that allows users to map the Option keys to
-    // meta.
+    // meta. When that setting is off, Option+letter produces special glyphs
+    // (Option+E = é, etc.), so we don't treat alt as meta by default. The
+    // exception is Enter, which never has an Option-modified glyph — TUIs like
+    // claude/vim/fish expect Option+Enter to arrive as ESC+CR (xterm
+    // convention), so we let alt-enter through here too.
     if OperatingSystem::get().is_mac() {
-        if !keystroke.meta {
+        if !keystroke.meta && !(keystroke.alt && keystroke.key == "enter") {
             return None;
         }
     } else {
