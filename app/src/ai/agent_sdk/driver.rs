@@ -22,7 +22,8 @@ use crate::ai::skills::{SkillManager, SkillWatcher};
 use crate::ai::{
     agent::conversation::AIConversationId,
     agent_sdk::driver::harness::{
-        task_env_vars, HarnessKind, HarnessRunner, ResumePayload, SavePoint, ThirdPartyHarness,
+        task_env_vars, HarnessCleanupDisposition, HarnessKind, HarnessRunner, ResumePayload,
+        SavePoint, ThirdPartyHarness,
     },
 };
 use crate::terminal::cli_agent_sessions::plugin_manager::{
@@ -268,6 +269,10 @@ pub struct AgentDriver {
     // The conversation ID to continue (if provided).
     restored_conversation_id: Option<AIConversationId>,
 
+    /// If set, a third-party-harness conversation to resume. Consumed when
+    /// preparing the harness runner and cleared afterward.
+    resume_payload: Option<ResumePayload>,
+
     /// Cloud providers set up within this driver session.
     cloud_providers: Vec<Box<dyn cloud_provider::CloudProvider>>,
 
@@ -278,11 +283,6 @@ pub struct AgentDriver {
     snapshot_disabled: bool,
     snapshot_upload_timeout: Duration,
     snapshot_script_timeout: Duration,
-
-    /// If set, a third-party-harness conversation to resume. Consumed by `prepare_harness`
-    /// when building the runner and taken back to `None` after use so subsequent runs start
-    /// fresh.
-    resume_payload: Option<ResumePayload>,
 }
 
 pub(crate) enum SDKConversationOutputStatus {
@@ -625,6 +625,7 @@ impl AgentDriver {
             harness: None,
             idle_on_complete,
             restored_conversation_id,
+            resume_payload,
             cloud_providers,
             environment,
             snapshot_disabled: snapshot_disabled.unwrap_or(false),
@@ -632,7 +633,6 @@ impl AgentDriver {
                 .unwrap_or(snapshot::DEFAULT_SNAPSHOT_UPLOAD_TIMEOUT),
             snapshot_script_timeout: snapshot_script_timeout
                 .unwrap_or(snapshot::DEFAULT_DECLARATIONS_SCRIPT_TIMEOUT),
-            resume_payload,
         })
     }
 
@@ -1520,11 +1520,6 @@ impl AgentDriver {
             .await
             .map_err(|_| AgentDriverError::InvalidRuntimeState)?;
         harness.prepare_environment_config(&working_dir, system_prompt.as_deref(), &secrets)?;
-
-        // Pull the resume payload off the driver so the harness runner can rehydrate any
-        // existing session/conversation state before launching its CLI. The payload variant
-        // is harness-specific; harnesses match on their own [`ResumePayload`] variant and
-        // ignore others.
         let resume = foreground
             .spawn(|me, _| me.resume_payload.take())
             .await
@@ -1588,14 +1583,31 @@ impl AgentDriver {
 
         // Final save after the command finishes.
         log::debug!("Triggering final save of harness conversation data");
-        report_if_error!(runner
+        let final_save_succeeded = match runner
             .save_conversation(SavePoint::Final, foreground)
             .await
-            .context("Failed to save harness conversation (final)"));
-        report_if_error!(runner
-            .cleanup(foreground)
+            .context("Failed to save harness conversation (final)")
+        {
+            Ok(()) => true,
+            Err(err) => {
+                report_error!(err);
+                false
+            }
+        };
+        let cleanup_disposition = if final_save_succeeded
+            && matches!(command_result.as_ref(), Ok(exit_code) if exit_code.was_successful())
+        {
+            HarnessCleanupDisposition::PreserveResumptionStateIfSupported
+        } else {
+            HarnessCleanupDisposition::DropResumptionState
+        };
+        if let Err(err) = runner
+            .cleanup(cleanup_disposition, foreground)
             .await
-            .context("Failed to clean up harness runtime state"));
+            .context("Failed to clean up harness runtime state")
+        {
+            report_error!(err);
+        }
 
         let exit_code = command_result?;
         log::debug!("Agent harness exited with status {exit_code}");

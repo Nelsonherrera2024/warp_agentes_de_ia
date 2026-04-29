@@ -8,8 +8,9 @@ use crate::ai::agent_events::{
     run_agent_event_driver, AgentEventConsumer, AgentEventConsumerControlFlow,
     AgentEventDriverConfig, MessageHydrator, ServerApiAgentEventSource,
 };
+use crate::ai::ambient_agents::{AmbientAgentTask, AmbientAgentTaskId};
 use crate::server::server_api::ai::{AIClient, AgentRunEvent};
-use crate::server::server_api::{ServerApi, ServerApiProvider};
+use crate::server::server_api::{AIApiError, ServerApi, ServerApiProvider};
 use anyhow::anyhow;
 use async_trait::async_trait;
 use futures::channel::mpsc;
@@ -90,6 +91,7 @@ pub struct OrchestrationEventPoller {
     server_api: Arc<ServerApi>,
     watched_run_ids: HashMap<AIConversationId, HashSet<String>>,
     event_cursor: HashMap<AIConversationId, i64>,
+    restore_fetch_failures: HashMap<AIConversationId, usize>,
     poll_backoff_index: HashMap<AIConversationId, usize>,
     pending_delivery: HashMap<AIConversationId, PendingDeliveryConfirmation>,
     conversation_statuses: HashMap<AIConversationId, ConversationStatus>,
@@ -100,9 +102,6 @@ pub struct OrchestrationEventPoller {
     /// Monotonic counter for SSE connection generations. Ensures stale
     /// callbacks from replaced connections are discarded.
     next_sse_generation: u64,
-    /// Consecutive failure count for the post-restore `get_ambient_agent_task`
-    /// fetch (resets on success). Drives exponential backoff for retries.
-    restore_fetch_failures: HashMap<AIConversationId, usize>,
 }
 
 pub enum OrchestrationEventPollerEvent {
@@ -110,6 +109,12 @@ pub enum OrchestrationEventPollerEvent {
 }
 
 impl OrchestrationEventPoller {
+    fn message_hydrator_for_run_id(&self, run_id: &str) -> MessageHydrator {
+        match run_id.parse::<AmbientAgentTaskId>() {
+            Ok(task_id) => MessageHydrator::for_task(self.server_api.clone(), task_id),
+            Err(_) => MessageHydrator::new(self.ai_client.clone()),
+        }
+    }
     pub fn new(ctx: &mut ModelContext<Self>) -> Self {
         let provider = ServerApiProvider::as_ref(ctx);
         let ai_client = provider.get_ai_client();
@@ -123,41 +128,30 @@ impl OrchestrationEventPoller {
             server_api,
             watched_run_ids: HashMap::new(),
             event_cursor: HashMap::new(),
+            restore_fetch_failures: HashMap::new(),
             poll_backoff_index: HashMap::new(),
             pending_delivery: HashMap::new(),
             conversation_statuses: HashMap::new(),
             poll_in_flight: HashSet::new(),
             sse_connections: HashMap::new(),
             next_sse_generation: 0,
-            restore_fetch_failures: HashMap::new(),
         }
     }
 
-    /// Constructs a poller wired to the supplied (mock) clients instead of
-    /// looking them up via `ServerApiProvider`. Lets unit tests inject a
-    /// `MockAIClient` while still subscribing to `BlocklistAIHistoryModel`.
     #[cfg(test)]
-    pub(super) fn new_with_clients_for_test(
-        ai_client: Arc<dyn AIClient>,
-        server_api: Arc<ServerApi>,
-        ctx: &mut ModelContext<Self>,
-    ) -> Self {
-        let history_model = BlocklistAIHistoryModel::handle(ctx);
-        ctx.subscribe_to_model(&history_model, |me, event, ctx| {
-            me.handle_history_event(event, ctx);
-        });
+    fn new_with_clients_for_test(ai_client: Arc<dyn AIClient>, server_api: Arc<ServerApi>) -> Self {
         Self {
             ai_client,
             server_api,
             watched_run_ids: HashMap::new(),
             event_cursor: HashMap::new(),
+            restore_fetch_failures: HashMap::new(),
             poll_backoff_index: HashMap::new(),
             pending_delivery: HashMap::new(),
             conversation_statuses: HashMap::new(),
             poll_in_flight: HashSet::new(),
             sse_connections: HashMap::new(),
             next_sse_generation: 0,
-            restore_fetch_failures: HashMap::new(),
         }
     }
 
@@ -199,6 +193,9 @@ impl OrchestrationEventPoller {
                     self.on_conversation_status_updated(*conversation_id, ctx);
                 }
             }
+            BlocklistAIHistoryEvent::RestoredConversations {
+                conversation_ids, ..
+            } => self.on_restored_conversations(conversation_ids, ctx),
             BlocklistAIHistoryEvent::ConversationServerTokenAssigned {
                 conversation_id, ..
             } => self.on_server_token_assigned(*conversation_id, ctx),
@@ -215,11 +212,11 @@ impl OrchestrationEventPoller {
             } => {
                 self.watched_run_ids.remove(conversation_id);
                 self.event_cursor.remove(conversation_id);
+                self.restore_fetch_failures.remove(conversation_id);
                 self.poll_backoff_index.remove(conversation_id);
                 self.pending_delivery.remove(conversation_id);
                 self.conversation_statuses.remove(conversation_id);
                 self.poll_in_flight.remove(conversation_id);
-                self.restore_fetch_failures.remove(conversation_id);
                 // SSE cleanup
                 // task's next send to fail, which terminates the task.
                 self.sse_connections.remove(conversation_id);
@@ -237,233 +234,6 @@ impl OrchestrationEventPoller {
             | BlocklistAIHistoryEvent::SplitConversation { .. }
             | BlocklistAIHistoryEvent::UpdatedConversationMetadata { .. }
             | BlocklistAIHistoryEvent::UpdatedConversationArtifacts { .. } => {}
-            BlocklistAIHistoryEvent::RestoredConversations {
-                conversation_ids, ..
-            } => {
-                self.on_restored_conversations(conversation_ids.clone(), ctx);
-            }
-        }
-    }
-
-    /// Handles restoration of conversations on startup (or driver re-attach).
-    ///
-    /// Re-establishes orchestration event delivery state that is not persisted
-    /// directly in memory: watched run_ids, the per-conversation event cursor,
-    /// and — for `Success` parents with watched children — the poll/SSE loop.
-    fn on_restored_conversations(
-        &mut self,
-        conversation_ids: Vec<AIConversationId>,
-        ctx: &mut ModelContext<Self>,
-    ) {
-        // Orchestration v2 owns the events endpoints and the cursor model.
-        // V1 conversations may carry a run_id but the v2-only event APIs
-        // would return spurious 4xx responses, so skip restore entirely
-        // when V2 is disabled.
-        if !FeatureFlag::OrchestrationV2.is_enabled() {
-            return;
-        }
-
-        for conv_id in conversation_ids {
-            let (run_id, cursor, status, is_viewer) = {
-                let history_model = BlocklistAIHistoryModel::as_ref(ctx);
-                let Some(conversation) = history_model.conversation(&conv_id) else {
-                    continue;
-                };
-                let is_viewer = conversation.is_viewing_shared_session();
-                let run_id = conversation.run_id();
-                let cursor = conversation.last_event_sequence().unwrap_or(0);
-                let status = conversation.status().clone();
-                (run_id, cursor, status, is_viewer)
-            };
-
-            // Shared-session viewers receive updates through session sharing;
-            // polling here would re-inject events the session has already
-            // processed.
-            if is_viewer {
-                continue;
-            }
-
-            // Initialize the in-memory cursor from the persisted SQLite value.
-            // A later server `GET /agent/runs/{run_id}` response may advance
-            // it to `max(SQLite, server)` before delivery starts.
-            //
-            // Note: a status transition arriving in the window before
-            // finish_restore_fetch completes may trigger
-            // start_event_delivery with only the SQLite cursor. This is
-            // acceptable — worst case is one extra batch of duplicate
-            // events.
-            self.event_cursor.insert(conv_id, cursor);
-            self.conversation_statuses.insert(conv_id, status.clone());
-
-            // Register the conversation's own run_id so lifecycle events for
-            // self are correctly filtered and the SSE/poll loop has a set
-            // of run_ids to open against.
-            if let Some(ref own) = run_id {
-                self.watched_run_ids
-                    .entry(conv_id)
-                    .or_default()
-                    .insert(own.clone());
-            }
-
-            // No run_id means we can't query the server for children or for
-            // the canonical cursor. There's nothing more to do here; if a
-            // run_id gets assigned later the standard self-registration path
-            // will pick it up.
-            let Some(run_id) = run_id else {
-                self.maybe_start_delivery_after_restore(conv_id, &status, ctx);
-                continue;
-            };
-
-            let Ok(task_id) = run_id.parse::<crate::ai::ambient_agents::AmbientAgentTaskId>()
-            else {
-                log::warn!("could not parse run_id {run_id:?} for {conv_id:?}");
-                self.maybe_start_delivery_after_restore(conv_id, &status, ctx);
-                continue;
-            };
-
-            self.spawn_restore_fetch(conv_id, task_id, cursor, ctx);
-        }
-    }
-
-    /// Issues `GET /agent/runs/{task_id}` and routes the result through
-    /// `finish_restore_fetch`. Used both for the initial post-restore fetch
-    /// and for backoff-driven retries.
-    fn spawn_restore_fetch(
-        &mut self,
-        conv_id: AIConversationId,
-        task_id: crate::ai::ambient_agents::AmbientAgentTaskId,
-        sqlite_cursor: i64,
-        ctx: &mut ModelContext<Self>,
-    ) {
-        let ai_client = self.ai_client.clone();
-        ctx.spawn(
-            async move { ai_client.get_ambient_agent_task(&task_id).await },
-            move |me, run_result, ctx| {
-                me.finish_restore_fetch(conv_id, task_id, sqlite_cursor, run_result, ctx);
-            },
-        );
-    }
-
-    /// Completes the post-restore async fetch by merging the server cursor,
-    /// installing the server-reported child run_ids, and — if the parent is
-    /// `Success` — starting event delivery. On a server-fetch failure,
-    /// schedules a retry with exponential backoff: V2 children always have a
-    /// server-side `ai_tasks` row, so the server is the authoritative source
-    /// for the watched run_id set, and any local fallback would be incomplete
-    /// anyway. Without network connectivity event delivery wouldn't function,
-    /// so retrying is the right behavior.
-    fn finish_restore_fetch(
-        &mut self,
-        conv_id: AIConversationId,
-        task_id: crate::ai::ambient_agents::AmbientAgentTaskId,
-        sqlite_cursor: i64,
-        run_result: anyhow::Result<crate::ai::ambient_agents::task::AmbientAgentTask>,
-        ctx: &mut ModelContext<Self>,
-    ) {
-        match run_result {
-            Ok(task) => {
-                // If the conversation was removed while the fetch was in-flight,
-                // the removal handler already cleaned up all poller state. Return
-                // early to avoid recreating watched_run_ids for a deleted conversation.
-                if !self.event_cursor.contains_key(&conv_id) {
-                    self.restore_fetch_failures.remove(&conv_id);
-                    return;
-                }
-
-                // Reset the retry counter on success.
-                self.restore_fetch_failures.remove(&conv_id);
-
-                // Merge the server cursor: use the max of SQLite and server
-                // values so we don't re-deliver events the client already
-                // acknowledged locally.
-                let server_seq = task.last_event_sequence.unwrap_or(0);
-                let merged = sqlite_cursor.max(server_seq);
-                self.event_cursor.insert(conv_id, merged);
-
-                // The server response includes `children` inline on
-                // `AmbientAgentTask`; this is the authoritative set of
-                // direct child run_ids for the parent.
-                //
-                // Insert children and reconnect SSE once if any new run_ids
-                // were added and a connection is already open (e.g. because a
-                // status transition raced with this fetch and opened SSE with
-                // only the parent's own run_id).
-                let had_sse = self.sse_connections.contains_key(&conv_id);
-                let watched = self.watched_run_ids.entry(conv_id).or_default();
-                let mut any_new_children = false;
-                for child in task.children {
-                    if watched.insert(child) {
-                        any_new_children = true;
-                    }
-                }
-                if any_new_children && had_sse {
-                    self.reconnect_sse(conv_id, ctx);
-                }
-
-                let status = BlocklistAIHistoryModel::as_ref(ctx)
-                    .conversation(&conv_id)
-                    .map(|c| c.status().clone())
-                    .unwrap_or(ConversationStatus::Success);
-                self.maybe_start_delivery_after_restore(conv_id, &status, ctx);
-            }
-            Err(err) => {
-                log::warn!("Restore: get_agent_run failed for {conv_id:?}: {err:#}; will retry");
-                self.start_restore_fetch_retry_timer(conv_id, task_id, sqlite_cursor, ctx);
-            }
-        }
-    }
-
-    /// Schedules a retry of the post-restore `get_ambient_agent_task` fetch
-    /// after an exponential backoff. The backoff schedule reuses
-    /// `POLL_BACKOFF_STEPS` (1s, 2s, 5s, 10s capped) keyed on a per-conversation
-    /// failure counter. The counter resets on success.
-    fn start_restore_fetch_retry_timer(
-        &mut self,
-        conv_id: AIConversationId,
-        task_id: crate::ai::ambient_agents::AmbientAgentTaskId,
-        sqlite_cursor: i64,
-        ctx: &mut ModelContext<Self>,
-    ) {
-        let failures = self
-            .restore_fetch_failures
-            .entry(conv_id)
-            .and_modify(|c| *c += 1)
-            .or_insert(1);
-        let step_index = failures.saturating_sub(1).min(POLL_BACKOFF_STEPS.len() - 1);
-        let backoff = Duration::from_secs(POLL_BACKOFF_STEPS[step_index]);
-        ctx.spawn(
-            async move { Timer::after(backoff).await },
-            move |me, _, ctx| {
-                // The conversation may have been removed in the meantime;
-                // if so, drop the retry. Otherwise re-issue the fetch.
-                if !me.event_cursor.contains_key(&conv_id) {
-                    me.restore_fetch_failures.remove(&conv_id);
-                    return;
-                }
-                me.spawn_restore_fetch(conv_id, task_id, sqlite_cursor, ctx);
-            },
-        );
-    }
-
-    /// Starts event delivery for a restored conversation if the parent is
-    /// currently `Success` and has at least one watched run_id. `InProgress`
-    /// parents are deferred to `on_conversation_status_updated` once they
-    /// next transition to `Success`.
-    fn maybe_start_delivery_after_restore(
-        &mut self,
-        conv_id: AIConversationId,
-        status: &ConversationStatus,
-        ctx: &mut ModelContext<Self>,
-    ) {
-        let has_watched = self
-            .watched_run_ids
-            .get(&conv_id)
-            .is_some_and(|w| !w.is_empty());
-        if !has_watched {
-            return;
-        }
-        if matches!(status, ConversationStatus::Success) {
-            self.start_event_delivery(conv_id, ctx);
         }
     }
 
@@ -491,8 +261,56 @@ impl OrchestrationEventPoller {
         // Trigger event delivery when a conversation with watched run_ids
         // becomes idle. With the event-push flag this opens an SSE stream;
         // otherwise it falls back to the existing polling loop.
-        if became_success && self.watched_run_ids.contains_key(&conversation_id) {
+        if became_success
+            && self.watched_run_ids.contains_key(&conversation_id)
+            && !self.restore_fetch_failures.contains_key(&conversation_id)
+        {
             self.start_event_delivery(conversation_id, ctx);
+        }
+    }
+
+    fn on_restored_conversations(
+        &mut self,
+        conversation_ids: &[AIConversationId],
+        ctx: &mut ModelContext<Self>,
+    ) {
+        if !FeatureFlag::OrchestrationV2.is_enabled() {
+            return;
+        }
+        for conversation_id in conversation_ids {
+            let Some(conversation) =
+                BlocklistAIHistoryModel::as_ref(ctx).conversation(conversation_id)
+            else {
+                continue;
+            };
+            if conversation.is_viewing_shared_session() {
+                continue;
+            }
+
+            self.conversation_statuses
+                .insert(*conversation_id, conversation.status().clone());
+
+            let sqlite_cursor = conversation.last_event_sequence().unwrap_or(0);
+            self.event_cursor.insert(*conversation_id, sqlite_cursor);
+
+            let Some(run_id) = conversation.run_id() else {
+                continue;
+            };
+
+            self.watched_run_ids
+                .entry(*conversation_id)
+                .or_default()
+                .insert(run_id.clone());
+
+            let Ok(task_id) = run_id.parse::<AmbientAgentTaskId>() else {
+                self.maybe_start_delivery_after_restore(*conversation_id, ctx);
+                continue;
+            };
+
+            self.restore_fetch_failures
+                .entry(*conversation_id)
+                .or_insert(0);
+            self.spawn_restore_fetch(*conversation_id, task_id, sqlite_cursor, ctx);
         }
     }
 
@@ -519,6 +337,139 @@ impl OrchestrationEventPoller {
             run_id
         };
         self.register_watched_run_id(conversation_id, run_id, ctx);
+    }
+
+    fn spawn_restore_fetch(
+        &mut self,
+        conversation_id: AIConversationId,
+        task_id: AmbientAgentTaskId,
+        sqlite_cursor: i64,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let ai_client = self.ai_client.clone();
+        let task_id_string = task_id.to_string();
+        let retry_task_id_string = task_id_string.clone();
+        ctx.spawn(
+            async move {
+                let task_id: AmbientAgentTaskId = task_id_string.parse()?;
+                ai_client.get_ambient_agent_task(&task_id).await
+            },
+            move |me, result, ctx| match result {
+                Ok(task) => me.finish_restore_fetch(conversation_id, sqlite_cursor, task, ctx),
+                Err(err) => me.handle_restore_fetch_error(
+                    conversation_id,
+                    retry_task_id_string.clone(),
+                    err,
+                    ctx,
+                ),
+            },
+        );
+    }
+
+    fn handle_restore_fetch_error(
+        &mut self,
+        conversation_id: AIConversationId,
+        task_id: String,
+        err: anyhow::Error,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let should_retry = err
+            .downcast_ref::<AIApiError>()
+            .map(AIApiError::is_retryable)
+            .unwrap_or(true);
+
+        if should_retry {
+            log::warn!(
+                "Failed to restore orchestration event state for {conversation_id:?} task_id={task_id}; retrying: {err:#}"
+            );
+            self.start_restore_fetch_retry_timer(conversation_id, task_id, ctx);
+            return;
+        }
+
+        log::warn!(
+            "Failed to restore orchestration event state for {conversation_id:?} task_id={task_id}; using persisted run_ids/cursor without server task metadata: {err:#}"
+        );
+        self.restore_fetch_failures.remove(&conversation_id);
+        self.maybe_start_delivery_after_restore(conversation_id, ctx);
+    }
+
+    fn finish_restore_fetch(
+        &mut self,
+        conversation_id: AIConversationId,
+        sqlite_cursor: i64,
+        task: AmbientAgentTask,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        self.restore_fetch_failures.remove(&conversation_id);
+
+        let merged_cursor = sqlite_cursor.max(task.last_event_sequence.unwrap_or(0));
+        self.event_cursor.insert(conversation_id, merged_cursor);
+
+        let watched = self.watched_run_ids.entry(conversation_id).or_default();
+        let mut added_child = false;
+        for child_run_id in task.children {
+            if watched.insert(child_run_id) {
+                added_child = true;
+            }
+        }
+
+        if added_child && self.sse_connections.contains_key(&conversation_id) {
+            self.reconnect_sse(conversation_id, ctx);
+        }
+
+        self.maybe_start_delivery_after_restore(conversation_id, ctx);
+    }
+
+    fn start_restore_fetch_retry_timer(
+        &mut self,
+        conversation_id: AIConversationId,
+        task_id: String,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let failures = self
+            .restore_fetch_failures
+            .entry(conversation_id)
+            .or_insert(0);
+        *failures += 1;
+        let delay_secs = POLL_BACKOFF_STEPS[(*failures - 1).min(POLL_BACKOFF_STEPS.len() - 1)];
+
+        ctx.spawn(
+            async move { Timer::after(Duration::from_secs(delay_secs)).await },
+            move |me, _, ctx| {
+                if !me.restore_fetch_failures.contains_key(&conversation_id) {
+                    return;
+                }
+                let Some(_) = BlocklistAIHistoryModel::as_ref(ctx).conversation(&conversation_id)
+                else {
+                    me.restore_fetch_failures.remove(&conversation_id);
+                    return;
+                };
+
+                let Ok(task_id) = task_id.parse::<AmbientAgentTaskId>() else {
+                    me.restore_fetch_failures.remove(&conversation_id);
+                    me.maybe_start_delivery_after_restore(conversation_id, ctx);
+                    return;
+                };
+
+                let sqlite_cursor = me.event_cursor.get(&conversation_id).copied().unwrap_or(0);
+                me.spawn_restore_fetch(conversation_id, task_id, sqlite_cursor, ctx);
+            },
+        );
+    }
+
+    fn maybe_start_delivery_after_restore(
+        &mut self,
+        conversation_id: AIConversationId,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let status = BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&conversation_id)
+            .map(|conversation| conversation.status().clone())
+            .or_else(|| self.conversation_statuses.get(&conversation_id).cloned());
+
+        if matches!(status, Some(ConversationStatus::Success)) {
+            self.start_event_delivery(conversation_id, ctx);
+        }
     }
 
     fn on_streaming_exchange_updated(
@@ -571,7 +522,8 @@ impl OrchestrationEventPoller {
             }
         }
 
-        let hydrator = MessageHydrator::new(self.ai_client.clone());
+        let hydrator =
+            self.message_hydrator_for_run_id(conversation.run_id().as_deref().unwrap_or_default());
         ctx.spawn(
             async move {
                 hydrator
@@ -605,15 +557,14 @@ impl OrchestrationEventPoller {
             .copied()
             .unwrap_or(0);
 
-        let ai_client = self.ai_client.clone();
-        let hydrator = MessageHydrator::new(ai_client.clone());
-
         // Capture own run_id to filter out self-originated lifecycle events.
         let self_run_id = BlocklistAIHistoryModel::as_ref(ctx)
             .conversation(&conversation_id)
             .and_then(|c| c.run_id())
             .map(|s| s.to_string())
             .unwrap_or_default();
+        let ai_client = self.ai_client.clone();
+        let hydrator = self.message_hydrator_for_run_id(&self_run_id);
 
         struct PollResult {
             events: Vec<crate::server::server_api::ai::AgentRunEvent>,
@@ -687,35 +638,21 @@ impl OrchestrationEventPoller {
             .max()
             .unwrap_or(previous_cursor);
         self.event_cursor.insert(conversation_id, max_seq);
-
-        // Persist the cursor to SQLite so that after a restart we can resume
-        // event delivery from this sequence number without re-delivering
-        // events the parent has already acted on.
-        BlocklistAIHistoryModel::handle(ctx).update(ctx, |model, ctx| {
-            model.update_event_sequence(conversation_id, max_seq, ctx);
+        BlocklistAIHistoryModel::handle(ctx).update(ctx, |history_model, ctx| {
+            history_model.update_event_sequence(conversation_id, max_seq, ctx);
         });
 
-        // Also persist the cursor to the server so driver / cloud restarts
-        // can resume without local SQLite state. Fire-and-forget: log on
-        // failure, don't block event delivery. The server persists the
-        // cursor on `ai_tasks.last_event_sequence`.
         let own_run_id = BlocklistAIHistoryModel::as_ref(ctx)
             .conversation(&conversation_id)
-            .and_then(|c| c.run_id());
+            .and_then(|conversation| conversation.run_id());
         if let Some(run_id) = own_run_id {
-            // TODO: consider debouncing this server write (see
-            // specs/replay-agent-events-on-restore/TECH.md Risks).
             let ai_client = self.ai_client.clone();
             ctx.spawn(
-                async move {
-                    ai_client
-                        .update_event_sequence_on_server(&run_id, max_seq)
-                        .await
-                },
+                async move { ai_client.update_event_sequence_on_server(&run_id, max_seq).await },
                 move |_, result, _| {
                     if let Err(err) = result {
                         log::warn!(
-                            "Failed to persist event cursor to server for {conversation_id:?}: {err:#}"
+                            "Failed to persist server-backed event cursor for {conversation_id:?}: {err:#}"
                         );
                     }
                 },
@@ -746,7 +683,7 @@ impl OrchestrationEventPoller {
         // Only reset backoff when events actually produce pending items.
         self.poll_backoff_index.remove(&conversation_id);
 
-        let pending = build_pending_events(messages, lifecycle_events);
+        let pending = build_pending_events(&events, messages, lifecycle_events);
         OrchestrationEventService::handle(ctx).update(ctx, |svc, ctx| {
             svc.enqueue_polled_events(conversation_id, pending, ctx);
         });
@@ -824,7 +761,6 @@ impl OrchestrationEventPoller {
             .unwrap_or(0);
 
         let server_api = self.server_api.clone();
-        let ai_client = self.ai_client.clone();
 
         let self_run_id = BlocklistAIHistoryModel::as_ref(ctx)
             .conversation(&conversation_id)
@@ -851,7 +787,7 @@ impl OrchestrationEventPoller {
 
         let config = AgentEventDriverConfig::retry_forever(watched.clone(), cursor);
         let source = ServerApiAgentEventSource::new(server_api);
-        let hydrator = MessageHydrator::new(ai_client);
+        let hydrator = self.message_hydrator_for_run_id(&self_run_id);
 
         ctx.spawn(
             async move {
@@ -1042,20 +978,32 @@ fn convert_lifecycle_events(
 }
 
 fn build_pending_events(
+    events: &[AgentRunEvent],
     messages: Vec<ReceivedMessageInput>,
     lifecycle_events: Vec<api::AgentEvent>,
 ) -> Vec<PendingEvent> {
     let mut pending = Vec::with_capacity(messages.len() + lifecycle_events.len());
     for msg in &messages {
+        let metadata = events
+            .iter()
+            .find(|event| {
+                event.event_type == "new_message"
+                    && event.ref_id.as_deref() == Some(msg.message_id.as_str())
+            })
+            .map(|event| (event.sequence, event.occurred_at.clone()));
+        let (sequence, occurred_at) =
+            metadata.unwrap_or_else(|| (0, chrono::Utc::now().to_rfc3339()));
         pending.push(PendingEvent {
             event_id: msg.message_id.clone(),
             source_agent_id: msg.sender_agent_id.clone(),
             attempt_count: 0,
             detail: PendingEventDetail::Message {
+                sequence,
                 message_id: msg.message_id.clone(),
                 addresses: msg.addresses.clone(),
                 subject: msg.subject.clone(),
                 message_body: msg.message_body.clone(),
+                occurred_at,
             },
         });
     }
