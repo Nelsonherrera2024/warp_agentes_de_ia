@@ -17,6 +17,7 @@ use crate::{
     },
     appearance::Appearance,
     context_chips::spacing::{self},
+    editor::position_id_for_cursor,
     features::FeatureFlag,
     settings::InputModeSettings,
     terminal::{settings::TerminalSettings, view::TerminalAction},
@@ -247,7 +248,9 @@ impl Input {
                 .is_profile_selector()
         {
             column.add_child(ChildView::new(&self.inline_profile_selector_view).finish());
-        } else if self.suggestions_mode_model.as_ref(app).is_slash_commands() {
+        } else if self.suggestions_mode_model.as_ref(app).is_slash_commands()
+            && !self.is_cloud_mode_input_v2_composing(app)
+        {
             column.add_child(ChildView::new(&self.inline_slash_commands_view).finish());
         } else if self.suggestions_mode_model.as_ref(app).is_prompts_menu() {
             column.add_child(ChildView::new(&self.inline_prompts_menu_view).finish());
@@ -387,6 +390,29 @@ impl Input {
                     ),
                 ),
             );
+        }
+
+        if self.suggestions_mode_model.as_ref(app).is_slash_commands() {
+            if let Some(view) = self.cloud_mode_v2_slash_commands_view.as_ref() {
+                let cursor_position = position_id_for_cursor(self.editor.id());
+                stack.add_positioned_overlay_child(
+                    ChildView::new(view).finish(),
+                    OffsetPositioning::from_axes(
+                        PositioningAxis::relative_to_stack_child(
+                            &cursor_position,
+                            PositionedElementOffsetBounds::WindowByPosition,
+                            OffsetType::Pixel(0.),
+                            AnchorPair::new(XAxisAnchor::Left, XAxisAnchor::Left),
+                        ),
+                        PositioningAxis::relative_to_stack_child(
+                            &cursor_position,
+                            PositionedElementOffsetBounds::Unbounded,
+                            OffsetType::Pixel(4.),
+                            AnchorPair::new(YAxisAnchor::Bottom, YAxisAnchor::Top),
+                        ),
+                    ),
+                );
+            }
         }
 
         if let Some(selected_workflow_state) = self.workflows_state.selected_workflow_state.as_ref()

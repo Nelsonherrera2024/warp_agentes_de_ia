@@ -273,9 +273,7 @@ impl View for InlineSlashCommandView {
     }
 }
 
-/// Build a Query that includes the StaticSlashCommands filter so both sync and
-/// async sources run.
-fn slash_command_query(text: &str) -> Query {
+pub(super) fn slash_command_query(text: &str) -> Query {
     Query {
         text: text.to_owned(),
         filters: SLASH_COMMAND_FILTERS.clone(),
