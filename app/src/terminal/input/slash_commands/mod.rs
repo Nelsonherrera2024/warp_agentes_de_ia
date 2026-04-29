@@ -9,6 +9,7 @@ use ai::skills::SkillReference;
 use warp_core::features::FeatureFlag;
 use warp_core::send_telemetry_from_ctx;
 use warp_core::ui::appearance::Appearance;
+use warp_core::ui::theme::AnsiColorIdentifier;
 use warpui::clipboard::ClipboardContent;
 use warpui::{SingletonEntity, ViewContext};
 
@@ -24,6 +25,7 @@ use crate::search::slash_command_menu::{SlashCommandId, StaticCommand};
 use crate::server::ids::SyncId;
 use crate::server::telemetry::SlashCommandAcceptedDetails;
 use crate::settings::AISettings;
+use crate::tab::SelectedTabColor;
 use crate::terminal::input::decorations::InputBackgroundJobOptions;
 use crate::terminal::input::inline_menu::{InlineMenuAction, InlineMenuType};
 use crate::terminal::input::message_bar::Message;
@@ -419,6 +421,45 @@ impl Input {
                 };
 
                 ctx.dispatch_typed_action(&WorkspaceAction::SetActiveTabName(name.to_owned()));
+            }
+            set_tab_color if command.name == commands::SET_TAB_COLOR.name => {
+                let Some(arg) = argument
+                    .map(|name| name.trim())
+                    .filter(|name| !name.is_empty())
+                else {
+                    show_error_toast(
+                        "Please provide a color after /set-tab-color (red, green, yellow, blue, magenta, cyan, none, or default)"
+                            .to_owned(),
+                        ctx,
+                    );
+                    return true;
+                };
+
+                // `none`/`clear` explicitly clear the color (suppressing any
+                // directory default); `default`/`reset` remove the manual override
+                // so the directory default can apply when `DirectoryTabColors`
+                // is enabled.
+                let color = match arg.to_ascii_lowercase().as_str() {
+                    "red" => SelectedTabColor::Color(AnsiColorIdentifier::Red),
+                    "green" => SelectedTabColor::Color(AnsiColorIdentifier::Green),
+                    "yellow" => SelectedTabColor::Color(AnsiColorIdentifier::Yellow),
+                    "blue" => SelectedTabColor::Color(AnsiColorIdentifier::Blue),
+                    "magenta" => SelectedTabColor::Color(AnsiColorIdentifier::Magenta),
+                    "cyan" => SelectedTabColor::Color(AnsiColorIdentifier::Cyan),
+                    "none" | "clear" => SelectedTabColor::Cleared,
+                    "default" | "reset" => SelectedTabColor::Unset,
+                    other => {
+                        show_error_toast(
+                            format!(
+                                "Unknown tab color '{other}'. Use one of: red, green, yellow, blue, magenta, cyan, none, or default."
+                            ),
+                            ctx,
+                        );
+                        return true;
+                    }
+                };
+
+                ctx.dispatch_typed_action(&WorkspaceAction::SetActiveTabColor(color));
             }
             create_env if command.name == commands::CREATE_ENVIRONMENT.name => {
                 // If the user included args after the slash command, treat them as repo paths/URLs.
