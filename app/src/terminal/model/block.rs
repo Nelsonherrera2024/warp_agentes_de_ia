@@ -3211,6 +3211,27 @@ impl ansi::Handler for Block {
         delegate!(self.text_area_size_chars(writer));
     }
 
+    fn set_current_working_directory(&mut self, path: String) {
+        if self.pwd.as_deref() == Some(path.as_str()) {
+            return;
+        }
+        self.pwd = Some(path);
+        self.event_proxy
+            .send_terminal_event(Event::BlockMetadataReceived(BlockMetadataReceivedEvent {
+                block_metadata: self.metadata(),
+                block_index: self.block_index,
+                // Preserve the block's in-band status so listeners can keep
+                // applying the same in-band guard they apply to precmd-driven
+                // metadata updates (e.g. skipping repo-detection / chip
+                // refreshes for in-band command blocks).
+                is_after_in_band_command: self.is_for_in_band_command,
+                is_done_bootstrapping: matches!(
+                    self.bootstrap_stage,
+                    BootstrapStage::PostBootstrapPrecmd
+                ),
+            }));
+    }
+
     fn precmd(&mut self, data: PrecmdValue) {
         record_trace_event!("command_execution:block:precmd");
         let is_after_in_band_command = data.was_sent_after_in_band_command();
